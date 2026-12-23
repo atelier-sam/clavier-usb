@@ -136,10 +136,11 @@ def _aoa_protocole(h):
 CLAVIER = bytes.fromhex(
     "05010906a101050719e029e71500250175019508810295017508810195067508150026ff00"
     "0507190029ff8100c0")
-# Souris relative : boutons + dx/dy signés.
+# Souris relative : 3 boutons + dx/dy signés. Descripteur HID standard (collection physique,
+# page des boutons 0x09, axes X/Y relatifs) — sinon Android refuse de l'enregistrer comme souris.
 SOURIS = bytes.fromhex(
-    "05010902a10109010501290316002501750195038102750595018101"
-    "05010930093115817f750895028106c0c0")
+    "05010902a1010901a10005091901290315002501950375018102"
+    "9501750581030501093009311581257f750895028106c0c0")
 CLAVIER_ID, SOURIS_ID = 1, 2
 
 
@@ -262,11 +263,12 @@ class Souris:
         aoa.enregistrer(SOURIS_ID, SOURIS)
 
     def bouger(self, dx, dy):
-        for v in (dx, dy):
-            pas = max(-127, min(127, v))
+        for axe, v in ((1, dx), (2, dy)):          # octet 1 = X, octet 2 = Y
             while v:
                 pas = max(-127, min(127, v))
-                self.aoa.rapport(SOURIS_ID, bytes([0, pas & 0xff, 0]))
+                rapport = [0, 0, 0]
+                rapport[axe] = pas & 0xff
+                self.aoa.rapport(SOURIS_ID, bytes(rapport))
                 v -= pas
                 time.sleep(0.01)
 
