@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""clavier-usb : un clavier (et une souris) USB pour un téléphone, par le câble.
+
+Fait croire au téléphone qu'un VRAI clavier USB est branché, grâce au protocole AOA d'Android
+(Android Open Accessory). Aucun débogage, aucun déverrouillage, aucun root : le téléphone reçoit
+les touches comme venant d'un clavier physique. Ne renvoie PAS l'écran — on tape en aveugle.
+
+    clavier-usb                      # liste les appareils, en choisit un, ouvre l'invite
+    clavier-usb liste                # montre les appareils USB et lequel serait pris
+    clavier-usb etat                 # version du protocole AOA de l'appareil choisi
+    clavier-usb taper "mon texte"    # tape ce texte puis rend la main
+    clavier-usb touches entree       # envoie des touches / combinaisons, puis rend la main
+    clavier-usb souris 120 -40 clic  # bouge le pointeur (relatif) et clique
+
+Détection TOUTES MARQUES : par défaut il retient tout appareil qui répond au protocole AOA (pas une
+liste de fabricants). Choisir : --serie XXXX ou --appareil 18d1:4ee1 (sinon : le seul téléphone AOA branché).
+
+Grammaire des touches (invite et commande « touches ») — jetons séparés par une espace :
+    =mon texte     tape le texte littéral (un « = » par bloc de texte)
+    entree tab echap  une touche nommée (voir « clavier-usb touches ? »)
+    ctrl+a  meta+i  alt+tab   une combinaison
+    s0.5           attend une demi-seconde
+
+Dans l'invite, une ligne SANS « : » au début est tapée telle quelle ; une ligne qui commence par
+« : » est lue comme des jetons de touches. « :aide », « :touches », « :quitter ».
+
+Pur Python + libusb du système (/opt/homebrew/lib). Testé le 23/12/2026 sur un Pixel 7 Pro verrouillé.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import sys
+import time
+
+# --- libusb, par ctypes (aucune dépendance pip) ---------------------------------------
+
+def _charger_libusb():
+    for nom in ("/opt/homebrew/lib/libusb-1.0.dylib", "/usr/local/lib/libusb-1.0.dylib",
+                ctypes.util.find_library("usb-1.0"), "libusb-1.0.so.0"):
+        if nom:
+            try:
+                return ctypes.CDLL(nom)
+            except OSError:
+                continue
+    sys.exit("libusb introuvable (brew install libusb)")
+
+
+lib = _charger_libusb()
+
+
+class Descripteur(ctypes.Structure):
+    _fields_ = [("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
+                ("bcdUSB", ctypes.c_uint16), ("bDeviceClass", ctypes.c_uint8),
+                ("bDeviceSubClass", ctypes.c_uint8), ("bDeviceProtocol", ctypes.c_uint8),
+                ("bMaxPacketSize0", ctypes.c_uint8), ("idVendor", ctypes.c_uint16),
+                ("idProduct", ctypes.c_uint16), ("bcdDevice", ctypes.c_uint16),
+                ("iManufacturer", ctypes.c_uint8), ("iProduct", ctypes.c_uint8),
+                ("iSerialNumber", ctypes.c_uint8), ("bNumConfigurations", ctypes.c_uint8)]
+
+
+# Sans argtypes, ctypes prend c_int pour chaque argument et TRONQUE les pointeurs 64 bits.
+VP = ctypes.c_void_p
+lib.libusb_init.argtypes = [ctypes.POINTER(VP)]
+lib.libusb_exit.argtypes = [VP]
+lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+lib.libusb_get_device_list.argtypes = [VP, ctypes.POINTER(ctypes.POINTER(VP))]
+lib.libusb_free_device_list.argtypes = [ctypes.POINTER(VP), ctypes.c_int]
+lib.libusb_get_device_descriptor.argtypes = [VP, ctypes.POINTER(Descripteur)]
+lib.libusb_open.argtypes = [VP, ctypes.POINTER(VP)]
+lib.libusb_close.argtypes = [VP]
+lib.libusb_get_string_descriptor_ascii.argtypes = [VP, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_int]
+lib.libusb_control_transfer.argtypes = [VP, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16,
+                                        ctypes.c_uint16, VP, ctypes.c_uint16, ctypes.c_uint]
+
+
+# Fabricants de téléphones connus : sert à choisir tout seul, jamais à exclure.
+VENDEURS = {0x18d1: "Google", 0x12d1: "Huawei", 0x339b: "Honor", 0x04e8: "Samsung",
+            0x2717: "Xiaomi", 0x22d9: "Oppo", 0x2a70: "OnePlus", 0x0b05: "Asus",
+            0x1004: "LG", 0x0fce: "Sony", 0x2916: "Fairphone", 0x05c6: "Qualcomm",
+            0x0bb4: "HTC/Pixel", 0x1ebf: "Realme"}
+
+
+class Ctx:
+    def __init__(self):
+        self.p = ctypes.c_void_p()
+        if lib.libusb_init(ctypes.byref(self.p)):
+            sys.exit("libusb_init a échoué")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        lib.libusb_exit(self.p)
+
+    def appareils(self):
+        liste = ctypes.POINTER(ctypes.c_void_p)()
+        n = lib.libusb_get_device_list(self.p, ctypes.byref(liste))
+        out = []
+        for i in range(n):
+            dev = liste[i]
+            d = Descripteur()
+            if lib.libusb_get_device_descriptor(dev, ctypes.byref(d)):
+                continue
+            h = ctypes.c_void_p()
+            if lib.libusb_open(dev, ctypes.byref(h)):
+                out.append((d.idVendor, d.idProduct, "", "", None, d.bDeviceClass))   # vu, non ouvrable
+                continue
+            out.append((d.idVendor, d.idProduct, _chaine(h, d.iProduct),
+                        _chaine(h, d.iSerialNumber), h, d.bDeviceClass))
+        lib.libusb_free_device_list(liste, 0)
+        return out
+
+
+def _chaine(h, index):
+    if not index:
+        return ""
+    buf = ctypes.create_string_buffer(255)
+    n = lib.libusb_get_string_descriptor_ascii(h, index, buf, 255)
+    return buf.raw[:n].decode("latin-1") if n > 0 else ""
+
+
+def _aoa_protocole(h):
+    """Version AOA d'un appareil déjà ouvert : 2 (clavier possible), 1 (AOA mais pas de clavier),
+    0 (ne répond pas / pas Android). Délai court car on interroge potentiellement tout le bus."""
+    buf = ctypes.create_string_buffer(2)
+    try:
+        if lib.libusb_control_transfer(h, 0xC0, 51, 0, 0, buf, 2, 800) < 0:
+            return 0
+    except OSError:
+        return 0
+    return buf.raw[0]
+
+
+# --- AOA : enregistrer un clavier, une souris, envoyer des rapports -------------------
+
+CLAVIER = bytes.fromhex(
+    "05010906a101050719e029e71500250175019508810295017508810195067508150026ff00"
+    "0507190029ff8100c0")
+# Souris relative : boutons + dx/dy signés.
+SOURIS = bytes.fromhex(
+    "05010902a10109010501290316002501750195038102750595018101"
+    "05010930093115817f750895028106c0c0")
+CLAVIER_ID, SOURIS_ID = 1, 2
+
+
+class Aoa:
+    def __init__(self, h):
+        self.h = h
+        self.enregistres = set()
+
+    def ctrl(self, type_, requete, valeur, index, data=b""):
+        buf = ctypes.create_string_buffer(data, len(data)) if data else None
+        r = lib.libusb_control_transfer(self.h, type_, requete, valeur, index, buf, len(data), 3000)
+        if r < 0:
+            raise OSError(f"transfert USB refusé (code {r}) : l'appareil a-t-il bougé ?")
+        return r
+
+    def protocole(self):
+        buf = ctypes.create_string_buffer(2)
+        if lib.libusb_control_transfer(self.h, 0xC0, 51, 0, 0, buf, 2, 3000) < 0:
+            return 0
+        return buf.raw[0]
+
+    def enregistrer(self, accessoire, descripteur):
+        if accessoire in self.enregistres:
+            return
+        self.ctrl(0x40, 54, accessoire, len(descripteur))        # ACCESSORY_REGISTER_HID
+        self.ctrl(0x40, 56, accessoire, 0, descripteur)          # ACCESSORY_SET_HID_REPORT_DESC
+        time.sleep(0.8)
+        self.enregistres.add(accessoire)
+
+    def rapport(self, accessoire, data):
+        self.ctrl(0x40, 57, accessoire, 0, data)                 # ACCESSORY_SEND_HID_EVENT
+
+    def liberer(self):
+        for a in self.enregistres:
+            with _silence():
+                self.ctrl(0x40, 55, a, 0)                        # ACCESSORY_UNREGISTER_HID
+
+
+class _silence:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        return True
+
+
+# --- touches ---------------------------------------------------------------------------
+
+MOD = {"ctrl": 0x01, "shift": 0x02, "alt": 0x04, "meta": 0x08, "gui": 0x08, "cmd": 0x08}
+NOM = {"entree": 0x28, "enter": 0x28, "echap": 0x29, "esc": 0x29, "retour": 0x2a, "back": 0x2a,
+       "tab": 0x2b, "espace": 0x2c, "space": 0x2c, "suppr": 0x4c, "del": 0x4c, "inser": 0x49,
+       "droite": 0x4f, "gauche": 0x50, "bas": 0x51, "haut": 0x52, "right": 0x4f, "left": 0x50,
+       "down": 0x51, "up": 0x52, "debut": 0x4a, "fin": 0x4d, "home": 0x4a, "end": 0x4d,
+       "pghaut": 0x4b, "pgbas": 0x4e, "capture": 0x46, "menu": 0x65, "verrmaj": 0x39}
+NOM.update({f"f{i}": 0x39 + i for i in range(1, 13)})
+# caractère -> (modificateur, code), disposition QWERTY US (le téléphone l'interprète selon SA
+# disposition ; chiffres et lettres sont sûrs, les symboles supposent QWERTY US).
+CHAR = {}
+for i, c in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    CHAR[c] = (0, 0x04 + i); CHAR[c.upper()] = (0x02, 0x04 + i)
+for i, c in enumerate("1234567890"):
+    CHAR[c] = (0, 0x1e + i)
+for c, (m, k) in {"!": (1, 0x1e), "@": (1, 0x1f), "#": (1, 0x20), "$": (1, 0x21), "%": (1, 0x22),
+                  "^": (1, 0x23), "&": (1, 0x24), "*": (1, 0x25), "(": (1, 0x26), ")": (1, 0x27),
+                  "-": (0, 0x2d), "_": (1, 0x2d), "=": (0, 0x2e), "+": (1, 0x2e), "[": (0, 0x2f),
+                  "{": (1, 0x2f), "]": (0, 0x30), "}": (1, 0x30), "\\": (0, 0x31), "|": (1, 0x31),
+                  ";": (0, 0x33), ":": (1, 0x33), "'": (0, 0x34), '"': (1, 0x34), "`": (0, 0x35),
+                  "~": (1, 0x35), ",": (0, 0x36), "<": (1, 0x36), ".": (0, 0x37), ">": (1, 0x37),
+                  "/": (0, 0x38), "?": (1, 0x38), " ": (0, 0x2c), "\t": (0, 0x2b), "\n": (0, 0x28)}.items():
+    CHAR[c] = (m, k)
+
+
+class Clavier:
+    def __init__(self, aoa):
+        self.aoa = aoa
+        aoa.enregistrer(CLAVIER_ID, CLAVIER)
+
+    def _frappe(self, mod, code):
+        self.aoa.rapport(CLAVIER_ID, bytes([mod, 0, code, 0, 0, 0, 0, 0]))
+        time.sleep(0.03)
+        self.aoa.rapport(CLAVIER_ID, bytes(8))
+        time.sleep(0.04)
+
+    def texte(self, s):
+        inconnus = ""
+        for c in s:
+            if c in CHAR:
+                self._frappe(*CHAR[c])
+            else:
+                inconnus += c
+        if inconnus:
+            print(f"  (non tapés, hors disposition : {inconnus!r})", file=sys.stderr)
+
+    def jeton(self, mot):
+        if mot.startswith("="):
+            return self.texte(mot[1:])
+        if mot and mot[0] == "s" and mot[1:].replace(".", "", 1).isdigit():
+            return time.sleep(float(mot[1:]))
+        *mods, base = mot.split("+")
+        m = 0
+        for x in mods:
+            if x not in MOD:
+                raise ValueError(f"modificateur inconnu : {x}")
+            m |= MOD[x]
+        base = base.lower()
+        if base in NOM:
+            self._frappe(m, NOM[base])
+        elif base in CHAR:
+            cm, ck = CHAR[base]
+            self._frappe(m | cm, ck)
+        elif base == "":
+            self._frappe(m, 0)
+        else:
+            raise ValueError(f"touche inconnue : {base}  (clavier-usb touches ? pour la liste)")
+
+
+class Souris:
+    def __init__(self, aoa):
+        self.aoa = aoa
+        aoa.enregistrer(SOURIS_ID, SOURIS)
+
+    def bouger(self, dx, dy):
+        for v in (dx, dy):
+            pas = max(-127, min(127, v))
+            while v:
+                pas = max(-127, min(127, v))
+                self.aoa.rapport(SOURIS_ID, bytes([0, pas & 0xff, 0]))
+                v -= pas
+                time.sleep(0.01)
+
+    def clic(self):
+        self.aoa.rapport(SOURIS_ID, bytes([1, 0, 0]))
+        time.sleep(0.05)
+        self.aoa.rapport(SOURIS_ID, bytes([0, 0, 0]))
+
+
+# --- choix de l'appareil ---------------------------------------------------------------
+
+def choisir(ctx, serie=None, vidpid=None):
+    tous = ctx.appareils()
+    vid = pid = None
+    if vidpid:
+        try:
+            vid, pid = (int(x, 16) for x in vidpid.split(":"))
+        except ValueError:
+            sys.exit("--appareil attend VID:PID en hexadécimal, ex. 18d1:4ee1")
+    cands = []
+    for v, p, prod, s, h, cls in tous:
+        if h is None:
+            continue
+        if serie and serie.lower() not in s.lower():
+            continue
+        if vid is not None and (v, p) != (vid, pid):
+            continue
+        if serie or vidpid:
+            cands.append((v, p, prod, s, h))
+            continue
+        if cls == 0x09:                      # concentrateur USB, jamais un téléphone
+            continue
+        # Toutes marques : on retient tout appareil qui RÉPOND au protocole AOA, plus les
+        # fabricants connus par sécurité (un téléphone pas encore en AOA sera sélectionné puis
+        # diagnostiqué proprement par la suite).
+        if _aoa_protocole(h) >= 1 or v in VENDEURS:
+            cands.append((v, p, prod, s, h))
+    if not cands:
+        sys.exit("aucun téléphone trouvé. « clavier-usb liste » montre tout ce qui est branché ; "
+                 "préciser --serie ou --appareil VID:PID.")
+    if len(cands) > 1:
+        print("plusieurs appareils ; préciser --serie ou --appareil VID:PID :", file=sys.stderr)
+        for v, p, prod, s, _ in cands:
+            print(f"  {v:04x}:{p:04x}  {prod or '?'}  série {s or '?'}", file=sys.stderr)
+        sys.exit(1)
+    v, p, prod, s, h = cands[0]
+    print(f"appareil : {prod or '?'} ({v:04x}:{p:04x}, série {s or '?'})", file=sys.stderr)
+    return h
+
+
+def cmd_liste(ctx):
+    for v, p, prod, s, h, cls in ctx.appareils():
+        marque = VENDEURS.get(v, "")
+        if h is None:
+            note = "  (non ouvrable : pris par le système ?)"
+        elif cls == 0x09:
+            note = ""                        # concentrateur, on ne sonde pas
+        else:
+            pr = _aoa_protocole(h)
+            note = ("  — CLAVIER possible (AOA 2)" if pr >= 2 else
+                    "  — AOA 1, pas de clavier" if pr == 1 else "")
+        print(f"{v:04x}:{p:04x}  {marque:9} {prod or '?':24} série {s or '?'}{note}")
+
+
+def invite(clav):
+    print("Invite clavier. Une ligne = texte tapé tel quel. « :entree », « :ctrl+a =salut entree ». "
+          "« :aide », « :quitter ».", file=sys.stderr)
+    while True:
+        try:
+            ligne = input("clavier> ")
+        except (EOFError, KeyboardInterrupt):
+            print(); return
+        if not ligne:
+            clav.jeton("entree"); continue
+        if ligne.startswith(":"):
+            reste = ligne[1:].strip()
+            if reste in ("q", "quitter", "quit"):
+                return
+            if reste in ("aide", "?", "help"):
+                print(__doc__[__doc__.index("Grammaire"):]); continue
+            if reste in ("touches", "keys"):
+                print("nommées :", ", ".join(sorted(NOM)))
+                print("modificateurs :", ", ".join(sorted(set(MOD)))); continue
+            try:
+                for mot in reste.split():
+                    clav.jeton(mot)
+            except (ValueError, OSError) as x:
+                print(f"  {x}", file=sys.stderr)
+        else:
+            clav.texte(ligne)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="clavier-usb", description="Clavier/souris USB pour un téléphone, par le câble (AOA).")
+    p.add_argument("--serie"); p.add_argument("--appareil", metavar="VID:PID")
+    sous = p.add_subparsers(dest="verbe")
+    sous.add_parser("liste")
+    sous.add_parser("etat")
+    t = sous.add_parser("taper"); t.add_argument("texte", nargs="+")
+    k = sous.add_parser("touches"); k.add_argument("jeton", nargs="*")
+    m = sous.add_parser("souris"); m.add_argument("arg", nargs="+", help="dx dy [clic]")
+    a = p.parse_args()
+
+    with Ctx() as ctx:
+        if a.verbe == "liste":
+            return cmd_liste(ctx)
+        h = choisir(ctx, a.serie, a.appareil)
+        aoa = Aoa(h)
+        proto = aoa.protocole()
+        if proto < 2:
+            sys.exit(f"cet appareil ne parle pas le clavier AOA (protocole {proto}). "
+                     "Un iPhone, un appareil éteint ou en mode dépannage ne convient pas.")
+        try:
+            if a.verbe == "etat":
+                print(f"protocole AOA {proto} : clavier et souris possibles")
+            elif a.verbe == "taper":
+                Clavier(aoa).texte(" ".join(a.texte))
+            elif a.verbe == "touches":
+                clav = Clavier(aoa)
+                if a.jeton == ["?"]:
+                    print("nommées :", ", ".join(sorted(NOM)))
+                    print("modificateurs :", ", ".join(sorted(set(MOD))))
+                else:
+                    for mot in a.jeton:
+                        clav.jeton(mot)
+            elif a.verbe == "souris":
+                s = Souris(aoa)
+                reste = list(a.arg)
+                if reste and reste[-1] == "clic":
+                    reste.pop()
+                    faire_clic = True
+                else:
+                    faire_clic = False
+                if len(reste) >= 2:
+                    s.bouger(int(reste[0]), int(reste[1]))
+                if faire_clic:
+                    s.clic()
+            else:
+                invite(Clavier(aoa))
+        finally:
+            aoa.liberer()
+
+
+if __name__ == "__main__":
+    main()
